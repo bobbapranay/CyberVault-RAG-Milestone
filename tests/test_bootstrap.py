@@ -71,3 +71,67 @@ def test_disabled_bootstrap_is_safe() -> None:
     )
 
     assert report.status == "disabled"
+
+
+def test_source_download_failure_has_safe_category() -> None:
+    settings = SimpleNamespace(
+        has_gemini_api_key=True,
+        chunk_size=500,
+        chunk_overlap=100,
+        embedding_dimension=3072,
+    )
+    store = SimpleNamespace(get_vector_count=lambda: 0)
+
+    report = ensure_knowledge_base(
+        settings=settings,
+        embedding_service=SimpleNamespace(),
+        vector_store=store,
+        enabled=True,
+        timeout_seconds=1,
+        downloader=lambda _url, _timeout: (_ for _ in ()).throw(
+            TimeoutError("private network detail")
+        ),
+    )
+
+    assert report.status == "failed"
+    assert report.failure_category == "source_download"
+    assert "retry" in report.actionable_error.lower()
+    assert "private network detail" not in report.actionable_error
+
+
+def test_missing_key_has_actionable_safe_error() -> None:
+    settings = SimpleNamespace(
+        has_gemini_api_key=False,
+        chunk_size=500,
+        chunk_overlap=100,
+    )
+
+    report = ensure_knowledge_base(
+        settings=settings,
+        embedding_service=SimpleNamespace(),
+        vector_store=SimpleNamespace(get_vector_count=lambda: 0),
+        enabled=True,
+        timeout_seconds=1,
+    )
+
+    assert report.failure_category == "missing_key"
+    assert "GEMINI_API_KEY" in report.actionable_error
+
+
+def test_bootstrap_uses_nist_fallback_when_primary_is_unavailable() -> None:
+    attempted_urls = []
+
+    def downloader(url: str, _timeout: int) -> bytes:
+        attempted_urls.append(url)
+        if "nvlpubs.nist.gov" in url:
+            raise TimeoutError("private")
+        return b"%PDF-1.7"
+
+    inputs = build_official_source_inputs(
+        timeout_seconds=1,
+        downloader=downloader,
+    )
+
+    assert attempted_urls[0].startswith("https://nvlpubs.nist.gov/")
+    assert "pub_id=957258" in attempted_urls[1]
+    assert inputs[0].filename == "NIST_CSWP_29_CSF_2.0.pdf"

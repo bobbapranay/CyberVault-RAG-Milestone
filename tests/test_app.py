@@ -299,3 +299,45 @@ def test_settings_page_displays_new_operational_settings() -> None:
     assert "Embedding model" in rendered_text
     assert "Relevance threshold" in rendered_text
     assert "Gemini API timeout" in rendered_text
+
+
+def test_bootstrap_status_renderer_displays_safe_counts_and_state() -> None:
+    from app import _render_bootstrap_status
+
+    st = MagicMock()
+    columns = [MagicMock(), MagicMock(), MagicMock(), MagicMock()]
+    st.columns.return_value = columns
+    st.session_state = {
+        "cv_bootstrap_status": {
+            "enabled": True,
+            "api_key_configured": True,
+            "execution_state": "failed",
+            "last_success": None,
+            "failure_category": "source_download",
+            "actionable_error": "Check network access, then retry.",
+        }
+    }
+    settings = SimpleNamespace(
+        knowledge_bootstrap_enabled=True,
+        has_gemini_api_key=True,
+        chroma_persist_directory=Path("/tmp/chroma"),
+        chroma_collection_name="cybervault_documents",
+    )
+
+    _render_bootstrap_status(st, settings)
+
+    metric_labels = [
+        call.args[0]
+        for column in columns
+        for call in column.metric.call_args_list
+    ]
+    assert "Bootstrap" in metric_labels
+    assert "Gemini API key" in metric_labels
+    assert "Indexed documents" in metric_labels
+    assert "Stored vectors" in metric_labels
+    rendered = " ".join(
+        str(call.args[0])
+        for call in (st.caption.call_args_list + st.warning.call_args_list)
+    )
+    assert "source_download" in rendered
+    assert "Check network access" in rendered

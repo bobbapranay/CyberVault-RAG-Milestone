@@ -275,3 +275,57 @@ def test_invalid_bootstrap_boolean_is_rejected(
 
     with pytest.raises(ConfigurationError, match="KNOWLEDGE_BOOTSTRAP_ENABLED"):
         load_settings()
+
+
+def test_streamlit_secrets_load_bootstrap_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    monkeypatch.setattr("config.PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    settings = load_settings(
+        secrets={
+            "GEMINI_API_KEY": "test-cloud-key",
+            "KNOWLEDGE_BOOTSTRAP_ENABLED": "true",
+            "EMBEDDING_DIMENSION": "3072",
+            "CHROMA_COLLECTION_NAME": "cybervault_documents",
+        }
+    )
+
+    assert settings.has_gemini_api_key is True
+    assert settings.knowledge_bootstrap_enabled is True
+    assert settings.embedding_dimension == 3072
+
+
+def test_process_environment_overrides_streamlit_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    monkeypatch.setattr("config.PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KNOWLEDGE_BOOTSTRAP_ENABLED", "false")
+
+    settings = load_settings(
+        secrets={"KNOWLEDGE_BOOTSTRAP_ENABLED": "true"}
+    )
+
+    assert settings.knowledge_bootstrap_enabled is False
+
+
+def test_streamlit_boolean_parses_true_false_and_on_off(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    monkeypatch.setattr("config.PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert load_settings(
+        secrets={"KNOWLEDGE_BOOTSTRAP_ENABLED": True}
+    ).knowledge_bootstrap_enabled is True
+    assert load_settings(
+        secrets={"KNOWLEDGE_BOOTSTRAP_ENABLED": "off"}
+    ).knowledge_bootstrap_enabled is False

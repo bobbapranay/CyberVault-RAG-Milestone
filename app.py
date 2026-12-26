@@ -5,7 +5,12 @@ from __future__ import annotations
 import html
 from typing import Any
 
-from config import ConfigurationError, Settings, load_settings
+from config import (
+    ConfigurationError,
+    Settings,
+    load_settings,
+    load_streamlit_secrets,
+)
 from core.embedding_service import EmbeddingService
 from core.generation_service import (
     GenerationError,
@@ -512,6 +517,8 @@ def _render_dashboard(
                 else "warning"
             )
             status_card(st, label=status[0], value=status[1], tone=tone)
+
+    _render_bootstrap_status(st, settings)
 
     section_heading(st, "Quick actions", "Continue your workflow")
     action_columns = st.columns(3)
@@ -1370,6 +1377,8 @@ def _render_settings(
         st.error("Configuration is unavailable.")
         return
 
+    _render_bootstrap_status(st, settings)
+
     section_heading(st, "Gemini configuration")
     gemini_label = "Connected key configured" if settings.has_gemini_api_key else "API key missing"
     gemini_tone = "good" if settings.has_gemini_api_key else "warning"
@@ -1460,14 +1469,36 @@ def _maybe_bootstrap_knowledge_base(
     settings: Settings,
 ) -> None:
     """Bootstrap only an empty collection when explicitly enabled."""
+    status = st.session_state.setdefault(
+        "cv_bootstrap_status",
+        {
+            "enabled": settings.knowledge_bootstrap_enabled,
+            "api_key_configured": settings.has_gemini_api_key,
+            "execution_state": "not_started",
+            "last_success": None,
+            "failure_category": None,
+            "actionable_error": None,
+        },
+    )
+    status["enabled"] = settings.knowledge_bootstrap_enabled
+    status["api_key_configured"] = settings.has_gemini_api_key
     if not settings.knowledge_bootstrap_enabled:
+        status["execution_state"] = "disabled"
         return
     if st.session_state.get("cv_bootstrap_attempted"):
         return
     st.session_state["cv_bootstrap_attempted"] = True
+    status["execution_state"] = "running"
     try:
         store = _get_chroma_store(st, settings)
-        if store.get_vector_count() > 0:
+        vector_count = store.get_vector_count()
+        status["vector_count"] = vector_count
+        status["document_count"] = len(store.list_documents())
+        if vector_count > 0:
+            status["execution_state"] = "preserved"
+            status["last_success"] = (
+                "Existing collection preserved; no re-indexing performed."
+            )
             return
         embedding_service = EmbeddingService(settings)
         try:
@@ -1481,6 +1512,21 @@ def _maybe_bootstrap_knowledge_base(
                 )
         finally:
             embedding_service.close()
+        status["execution_state"] = report.status
+        status["failure_category"] = report.failure_category
+        status["actionable_error"] = report.actionable_error
+        status["document_count"] = len(store.list_documents())
+        status["vector_count"] = store.get_vector_count()
+        if report.status == "bootstrapped":
+            status["last_success"] = (
+                f"Bootstrapped {report.documents_processed} documents "
+                f"and {report.vectors_stored} vectors"
+                + (
+                    f" at {report.embedding_dimension} dimensions."
+                    if report.embedding_dimension
+                    else "."
+                )
+            )
         if report.status == "missing_key":
             st.warning(
                 "The knowledge base is empty. Configure GEMINI_API_KEY to "
@@ -1488,14 +1534,75 @@ def _maybe_bootstrap_knowledge_base(
             )
         elif report.status == "failed":
             st.warning(
-                "The knowledge base could not be prepared. Retrieval remains "
-                "available only for any existing indexed content."
+                "The knowledge base could not be prepared. "
+                f"{report.actionable_error or 'Check configuration and retry.'}"
             )
     except Exception:
-        st.warning(
-            "The knowledge base could not be initialized. "
-            "Check storage and API configuration."
+        status["execution_state"] = "failed"
+        status["failure_category"] = "unexpected"
+        status["actionable_error"] = (
+            "Check ChromaDB storage and application startup logs, then retry."
         )
+        st.warning(status["actionable_error"])
+
+
+def _render_bootstrap_status(st: Any, settings: Settings) -> None:
+    """Render safe, visible bootstrap diagnostics and collection counts."""
+    status = st.session_state.setdefault(
+        "cv_bootstrap_status",
+        {
+            "enabled": settings.knowledge_bootstrap_enabled,
+            "api_key_configured": settings.has_gemini_api_key,
+            "execution_state": "not_started",
+            "last_success": None,
+            "failure_category": None,
+            "actionable_error": None,
+        },
+    )
+    try:
+        store = _get_chroma_store(st, settings)
+        vector_count = store.get_vector_count()
+        document_count = len(store.list_documents())
+    except Exception:
+        vector_count = status.get("vector_count", "Unavailable")
+        document_count = status.get("document_count", "Unavailable")
+
+    status["vector_count"] = vector_count
+    status["document_count"] = document_count
+    section_heading(st, "Bootstrap status", "Production knowledge initialization")
+    columns = st.columns(4)
+    columns[0].metric(
+        "Bootstrap",
+        "Enabled" if status["enabled"] else "Disabled",
+    )
+    columns[1].metric(
+        "Gemini API key",
+        "Configured" if status["api_key_configured"] else "Not configured",
+    )
+    columns[2].metric("Indexed documents", str(document_count))
+    columns[3].metric("Stored vectors", str(vector_count))
+
+    execution_state = str(status.get("execution_state") or "not_started")
+    state_label = execution_state.replace("_", " ").title()
+    st.caption(f"Bootstrap execution state: {state_label}")
+    last_success = status.get("last_success")
+    if last_success:
+        st.success(last_success)
+    failure_category = status.get("failure_category")
+    if failure_category:
+        st.warning(
+            f"Failure category: {failure_category}. "
+            f"{status.get('actionable_error') or 'Check configuration and retry.'}"
+        )
+    if status["enabled"] and status["execution_state"] not in {
+        "running",
+        "disabled",
+        "preserved",
+        "bootstrapped",
+    }:
+        if st.button("Retry bootstrap", key="cv_retry_bootstrap"):
+            st.session_state.pop("cv_bootstrap_attempted", None)
+            st.rerun()
 
 
 def main() -> None:
@@ -1516,8 +1623,9 @@ def main() -> None:
     )
     _render_styles(st)
 
+    streamlit_secrets = load_streamlit_secrets(st=st)
     try:
-        settings = load_settings()
+        settings = load_settings(secrets=streamlit_secrets)
         config_error = None
     except ConfigurationError as exc:
         settings = None

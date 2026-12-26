@@ -7,6 +7,7 @@ import re
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -161,6 +162,8 @@ def _read_boolean(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
+    if isinstance(value, bool):
+        return value
     normalized = value.strip().casefold()
     if normalized in {"1", "true", "yes", "on"}:
         return True
@@ -171,7 +174,101 @@ def _read_boolean(name: str, default: bool) -> bool:
     )
 
 
-def load_settings() -> Settings:
+SUPPORTED_CONFIG_NAMES = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GEMINI_EMBEDDING_MODEL",
+        "GEMINI_GENERATION_MODEL",
+        "CHROMA_PERSIST_DIRECTORY",
+        "CHROMA_COLLECTION_NAME",
+        "CHUNK_SIZE",
+        "CHUNK_OVERLAP",
+        "RETRIEVAL_TOP_K",
+        "EMBEDDING_BATCH_SIZE",
+        "EMBEDDING_DIMENSION",
+        "RETRIEVAL_MAX_TOP_K",
+        "RETRIEVAL_MIN_DISTANCE",
+        "GENERATION_TEMPERATURE",
+        "GENERATION_MAX_OUTPUT_TOKENS",
+        "RAG_CONTEXT_LIMIT",
+        "GEMINI_API_TIMEOUT_MS",
+        "KNOWLEDGE_BOOTSTRAP_ENABLED",
+        "BOOTSTRAP_TIMEOUT_SECONDS",
+        "MAX_UPLOAD_SIZE_MB",
+    }
+)
+
+_STREAMLIT_SECRET_ENV_VALUES: dict[str, str] = {}
+
+
+def _flatten_secret_mapping(
+    secrets: Mapping[str, object],
+    *,
+    prefix: str = "",
+) -> dict[str, object]:
+    """Flatten Streamlit secret sections into supported environment names."""
+    flattened: dict[str, object] = {}
+    for key, value in secrets.items():
+        name = str(key).upper()
+        full_name = f"{prefix}_{name}" if prefix else name
+        if isinstance(value, Mapping):
+            flattened.update(
+                _flatten_secret_mapping(value, prefix=full_name)
+            )
+        else:
+            flattened[name] = value
+            flattened[full_name] = value
+    return flattened
+
+
+def load_streamlit_secrets(
+    *,
+    st: object | None = None,
+) -> dict[str, object]:
+    """Read Streamlit secrets without exposing secret values."""
+    if st is None:
+        try:
+            import streamlit as streamlit_module
+            st = streamlit_module
+        except ImportError:
+            return {}
+    try:
+        raw_secrets = getattr(st, "secrets", {})
+        if hasattr(raw_secrets, "to_dict"):
+            raw_secrets = raw_secrets.to_dict()
+        if not isinstance(raw_secrets, Mapping):
+            return {}
+        return _flatten_secret_mapping(raw_secrets)
+    except Exception:
+        return {}
+
+
+def apply_streamlit_secrets(secrets: Mapping[str, object] | None) -> None:
+    """Fill missing environment variables from safely named Streamlit secrets."""
+    global _STREAMLIT_SECRET_ENV_VALUES
+    for name, injected_value in _STREAMLIT_SECRET_ENV_VALUES.items():
+        if os.getenv(name) == injected_value:
+            os.environ.pop(name, None)
+    _STREAMLIT_SECRET_ENV_VALUES = {}
+    if not secrets:
+        return
+    for name in SUPPORTED_CONFIG_NAMES:
+        if os.getenv(name) is not None:
+            continue
+        value = secrets.get(name)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            os.environ[name] = "true" if value else "false"
+        else:
+            os.environ[name] = str(value).strip()
+        _STREAMLIT_SECRET_ENV_VALUES[name] = os.environ[name]
+
+
+def load_settings(
+    *,
+    secrets: Mapping[str, object] | None = None,
+) -> Settings:
     """Load settings from the project's .env file and process environment."""
     try:
         from dotenv import load_dotenv
@@ -182,6 +279,7 @@ def load_settings() -> Settings:
         ) from exc
 
     load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
+    apply_streamlit_secrets(secrets)
 
     persist_directory = os.getenv(
         "CHROMA_PERSIST_DIRECTORY",
