@@ -34,10 +34,14 @@ class Settings:
     embedding_batch_size: int = 32
     embedding_dimension: int = 3072
     retrieval_max_top_k: int = 20
-    retrieval_min_distance: float | None = None
+    retrieval_min_distance: float | None = 0.30
     generation_temperature: float = 0.2
     generation_max_output_tokens: int = 1024
     rag_context_limit: int = 12000
+    gemini_api_timeout_ms: int = 30000
+    knowledge_bootstrap_enabled: bool = False
+    bootstrap_timeout_seconds: int = 30
+    max_upload_size_mb: int = 50
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -139,6 +143,32 @@ def validate_config(settings: Settings) -> None:
         )
     if settings.rag_context_limit <= 0:
         raise ConfigurationError("RAG_CONTEXT_LIMIT must be greater than zero.")
+    if not 1000 <= settings.gemini_api_timeout_ms <= 300000:
+        raise ConfigurationError(
+            "GEMINI_API_TIMEOUT_MS must be between 1000 and 300000."
+        )
+    if not 1 <= settings.bootstrap_timeout_seconds <= 300:
+        raise ConfigurationError(
+            "BOOTSTRAP_TIMEOUT_SECONDS must be between 1 and 300."
+        )
+    if not 1 <= settings.max_upload_size_mb <= 500:
+        raise ConfigurationError(
+            "MAX_UPLOAD_SIZE_MB must be between 1 and 500."
+        )
+
+
+def _read_boolean(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(
+        f"{name} must be true/false or a recognized on/off value."
+    )
 
 
 def load_settings() -> Settings:
@@ -159,6 +189,9 @@ def load_settings() -> Settings:
     ).strip()
     if not persist_directory:
         raise ConfigurationError("CHROMA_PERSIST_DIRECTORY must not be empty.")
+    persist_path = Path(persist_directory).expanduser()
+    if not persist_path.is_absolute():
+        persist_path = PROJECT_ROOT / persist_path
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or None
 
     settings = Settings(
@@ -169,7 +202,7 @@ def load_settings() -> Settings:
         generation_model=os.getenv(
             "GEMINI_GENERATION_MODEL", "gemini-3.5-flash-lite"
         ).strip(),
-        chroma_persist_directory=Path(persist_directory).expanduser(),
+        chroma_persist_directory=persist_path,
         chroma_collection_name=os.getenv(
             "CHROMA_COLLECTION_NAME", "cybervault_documents"
         ).strip(),
@@ -181,7 +214,7 @@ def load_settings() -> Settings:
         retrieval_max_top_k=_read_integer("RETRIEVAL_MAX_TOP_K", 20),
         retrieval_min_distance=_read_optional_float(
             "RETRIEVAL_MIN_DISTANCE",
-            None,
+            0.30,
         ),
         generation_temperature=_read_float("GENERATION_TEMPERATURE", 0.2),
         generation_max_output_tokens=_read_integer(
@@ -189,6 +222,22 @@ def load_settings() -> Settings:
             1024,
         ),
         rag_context_limit=_read_integer("RAG_CONTEXT_LIMIT", 12000),
+        gemini_api_timeout_ms=_read_integer(
+            "GEMINI_API_TIMEOUT_MS",
+            30000,
+        ),
+        knowledge_bootstrap_enabled=_read_boolean(
+            "KNOWLEDGE_BOOTSTRAP_ENABLED",
+            False,
+        ),
+        bootstrap_timeout_seconds=_read_integer(
+            "BOOTSTRAP_TIMEOUT_SECONDS",
+            30,
+        ),
+        max_upload_size_mb=_read_integer(
+            "MAX_UPLOAD_SIZE_MB",
+            50,
+        ),
     )
     validate_config(settings)
     return settings

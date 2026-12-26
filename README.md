@@ -158,13 +158,25 @@ CHUNK_SIZE=500
 CHUNK_OVERLAP=100
 RETRIEVAL_TOP_K=5
 RETRIEVAL_MAX_TOP_K=20
-RETRIEVAL_MIN_DISTANCE=
+RETRIEVAL_MIN_DISTANCE=0.30
+GEMINI_API_TIMEOUT_MS=30000
 EMBEDDING_BATCH_SIZE=32
 EMBEDDING_DIMENSION=3072
 GENERATION_TEMPERATURE=0.2
 GENERATION_MAX_OUTPUT_TOKENS=1024
 RAG_CONTEXT_LIMIT=12000
 ```
+
+`GEMINI_API_TIMEOUT_MS` is an SDK request timeout in milliseconds. The
+application default is 30 seconds. Embedding and generation requests use
+SDK-level timeouts and retain a separate bounded application retry loop.
+
+`RETRIEVAL_MIN_DISTANCE=0.30` is the default evidence threshold. In the
+existing eight-query live retrieval evaluation, every relevant annotated
+chunk was retrieved at a cosine distance at or below `0.246628`; `0.30`
+provides a modest margin while retaining all of those relevant results.
+Cosine distance is lower for greater similarity. Set
+`RETRIEVAL_MIN_DISTANCE=off` to disable threshold filtering.
 
 Do not commit `.env` or paste a real key into source code or documentation.
 
@@ -175,6 +187,25 @@ streamlit run app.py
 ```
 
 Open the URL printed by Streamlit, typically `http://localhost:8501`.
+
+## Production configuration
+
+Streamlit Community Cloud is the recommended public milestone deployment:
+
+```powershell
+streamlit run app.py
+```
+
+Configure API credentials and application settings through the platform secret
+manager. Do not commit `.env` or real secret values.
+
+For an empty deployed collection, set `KNOWLEDGE_BOOTSTRAP_ENABLED=true`
+to bootstrap the documented official knowledge sources. It uses
+`gemini-embedding-001` and 3072-dimensional vectors and never re-indexes an
+existing collection.
+
+See [docs/deployment.md](docs/deployment.md) for the deployment, persistence,
+backup, health-check, and recovery strategy.
 
 ## Usage
 

@@ -119,3 +119,65 @@ def test_api_error_returns_safe_message(tmp_path: Path) -> None:
 
     with pytest.raises(GenerationError, match="generation request failed"):
         service.generate("Question")
+
+
+def test_generation_request_uses_configured_timeout_and_no_sdk_retries(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    settings = Settings(**{
+        **settings.__dict__,
+        "gemini_api_timeout_ms": 45000,
+    })
+    models = FakeModels([SimpleNamespace(text="Done.")])
+    service = GenerationService(
+        settings,
+        client=SimpleNamespace(models=models),
+    )
+
+    service.generate("Question")
+
+    http_options = models.calls[0]["config"].http_options
+    assert http_options.timeout == 45000
+    assert http_options.retry_options.attempts == 1
+
+
+def test_timeout_is_retried_then_returns_safe_message(tmp_path: Path) -> None:
+    class APITimeout(TimeoutError):
+        pass
+
+    delays = []
+    models = FakeModels([APITimeout("private"), APITimeout("private")])
+    service = GenerationService(
+        _settings(tmp_path),
+        client=SimpleNamespace(models=models),
+        max_retries=1,
+        base_delay_seconds=0.25,
+        sleep=lambda delay: delays.append(delay),
+    )
+
+    with pytest.raises(GenerationError, match="generation request failed"):
+        service.generate("Question")
+
+    assert len(models.calls) == 2
+    assert delays == [0.25]
+
+
+def test_permanent_auth_error_is_not_retried(tmp_path: Path) -> None:
+    class APIError(Exception):
+        code = 403
+
+    delays = []
+    models = FakeModels([APIError("private")])
+    service = GenerationService(
+        _settings(tmp_path),
+        client=SimpleNamespace(models=models),
+        max_retries=3,
+        sleep=lambda delay: delays.append(delay),
+    )
+
+    with pytest.raises(GenerationError, match="generation request failed"):
+        service.generate("Question")
+
+    assert len(models.calls) == 1
+    assert delays == []

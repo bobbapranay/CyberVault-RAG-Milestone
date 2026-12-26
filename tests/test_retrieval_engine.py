@@ -195,3 +195,43 @@ def test_optional_distance_threshold_filters_results(tmp_path: Path) -> None:
     assert strict.returned_count == 1
     assert strict.chunks[0].filename == "a.txt"
     assert disabled.returned_count == 2
+
+
+def test_distance_threshold_includes_exact_boundary_and_filters_above(
+    tmp_path: Path,
+) -> None:
+    store = ChromaStore(_settings(tmp_path / "vectors"))
+    chunks = (
+        _chunk("doc-a", "a.txt", 0, None),
+        _chunk("doc-b", "b.txt", 0, None),
+    )
+    store.add_document((chunks[0],), {chunks[0].chunk_id: (1.0, 0.0)})
+    store.add_document((chunks[1],), {chunks[1].chunk_id: (0.0, 1.0)})
+    models = SimpleNamespace(
+        embed_content=lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0, 0.0])]
+        )
+    )
+    service = EmbeddingService(
+        _settings(tmp_path / "vectors"),
+        client=SimpleNamespace(models=models),
+    )
+
+    boundary = retrieve_documents(
+        "A question",
+        top_k=2,
+        maximum_distance=0.0,
+        embedding_service=service,
+        vector_store=store,
+    )
+    beyond = retrieve_documents(
+        "A question",
+        top_k=2,
+        maximum_distance=0.499999,
+        embedding_service=service,
+        vector_store=store,
+    )
+
+    assert boundary.returned_count == 1
+    assert boundary.chunks[0].cosine_distance == 0.0
+    assert beyond.returned_count == 1

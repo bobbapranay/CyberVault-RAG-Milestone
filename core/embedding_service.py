@@ -13,6 +13,7 @@ from ingestion.models import DocumentChunk
 
 logger = logging.getLogger(__name__)
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+PERMANENT_STATUS_CODES = frozenset({400, 401, 403, 404})
 RETRYABLE_EXCEPTION_NAMES = frozenset(
     {
         "ConnectError",
@@ -223,6 +224,10 @@ class EmbeddingService:
             ) from exc
 
         client = self._get_client()
+        http_options = types.HttpOptions(
+            timeout=self.settings.gemini_api_timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
         for attempt in range(self._max_retries + 1):
             try:
                 response = client.models.embed_content(
@@ -231,6 +236,7 @@ class EmbeddingService:
                     config=types.EmbedContentConfig(
                         task_type=task_type,
                         output_dimensionality=self.settings.embedding_dimension,
+                        http_options=http_options,
                     ),
                 )
                 return self._validate_response(response, len(texts))
@@ -239,6 +245,11 @@ class EmbeddingService:
             except Exception as exc:
                 status_code = self._status_code(exc)
                 retryable = self._is_retryable(exc)
+                retryable = (
+                    retryable
+                    and status_code not in PERMANENT_STATUS_CODES
+                    and status_code != 400
+                )
                 if retryable and attempt < self._max_retries:
                     delay = min(
                         self._base_delay_seconds * (2**attempt),

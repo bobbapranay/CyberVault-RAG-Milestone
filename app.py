@@ -21,6 +21,7 @@ from core.rag_pipeline import (
 )
 from ingestion.document_loader import generate_document_id
 from ingestion.inspection import inspect_chunks
+from ingestion.bootstrap import ensure_knowledge_base
 from ingestion.indexing_pipeline import IndexingReport, index_processed_documents
 from ingestion.models import DocumentInput, DocumentProcessingResult
 from ingestion.processor import ingest_documents
@@ -145,8 +146,39 @@ def _render_styles(st: Any) -> None:
             margin-right: 12%; padding: 12px 14px; border-radius: 12px 12px 12px 3px;
             background: rgba(15, 23, 42, .72); border: 1px solid rgba(148, 163, 184, .14);
         }
+        .cv-chat-mode {
+            display: inline-block; border-radius: 999px; padding: 3px 8px;
+            margin-bottom: 7px; font-size: .72rem; font-weight: 760;
+            letter-spacing: .08em; text-transform: uppercase;
+        }
+        .cv-chat-mode-rag { background: rgba(52, 211, 153, .14); color: #86efac; }
+        .cv-chat-mode-plain { background: rgba(96, 165, 250, .14); color: #93c5fd; }
+        .cv-chat-mode-compare { background: rgba(167, 139, 250, .14); color: #c4b5fd; }
+        .cv-source-card {
+            border: 1px solid rgba(148, 163, 184, .15);
+            border-left: 3px solid #60a5fa;
+            border-radius: 9px; padding: 8px 10px; margin: 6px 0;
+            background: rgba(15, 23, 42, .45);
+        }
+        .cv-relevance {
+            display: inline-block; border-radius: 999px; padding: 3px 8px;
+            margin-right: 6px; font-size: .76rem;
+            background: rgba(96, 165, 250, .13); color: #bfdbfe;
+        }
+        .cv-divider { border-top: 1px solid rgba(148, 163, 184, .12); margin: .9rem 0; }
         .cv-settings-value {
             color: #e8edf8; font-weight: 650; word-break: break-word;
+        }
+        [data-testid="stCaptionContainer"] { color: #94a3b8; }
+        [data-testid="stMarkdownContainer"] code {
+            background: rgba(2, 6, 23, .38);
+            border: 1px solid rgba(148, 163, 184, .12);
+        }
+        @media (max-width: 900px) {
+            .block-container { padding-left: 1rem; padding-right: 1rem; }
+            .cv-chat-user { margin-left: 3%; }
+            .cv-chat-assistant { margin-right: 3%; }
+            [data-testid="column"] { width: 100%; }
         }
         </style>
         """,
@@ -179,6 +211,26 @@ def _status_card(st: Any, label: str, value: str) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def _safe_ui_error(operation: str, exc: Exception) -> str:
+    """Return a user-facing error without exposing exception details."""
+    message = str(exc).lower()
+    if (
+        isinstance(exc, TimeoutError)
+        or isinstance(exc, ConnectionError)
+        or "timeout" in message
+        or "timed out" in message
+    ):
+        return (
+            f"{operation} timed out. Check the API connection and timeout "
+            "setting, then try again."
+        )
+    if "rate limit" in message or "429" in message:
+        return f"{operation} reached the Gemini rate limit. Wait briefly and try again."
+    if "api key" in message or "authentication" in message or "401" in message:
+        return f"{operation} requires a valid Gemini API key."
+    return f"{operation} could not be completed. Check the configuration and try again."
 
 
 def _get_chroma_store(st: Any, settings: Settings) -> ChromaStore:
@@ -249,7 +301,15 @@ def _render_indexed_documents(st: Any, store: ChromaStore | None) -> None:
 
     st.subheader("Indexed documents")
     if not documents:
-        st.info("No documents have been indexed in this ChromaDB collection.")
+        empty_state(
+            st,
+            title="No indexed documents",
+            description=(
+                "Upload a PDF, TXT, or Markdown file, process it, and index "
+                "it to make source-aware retrieval available."
+            ),
+            label="VECTOR STORAGE",
+        )
         return
 
     header = st.columns((3, 3, 1, 1, 1))
@@ -393,13 +453,21 @@ def _render_dashboard(
         (
             "Embedding model",
             settings.embedding_model if settings is not None else "Unavailable",
-            "Document and query vectors",
+            (
+                f"{settings.embedding_dimension}-dimensional vectors"
+                if settings is not None
+                else "Document and query vectors"
+            ),
             "blue",
         ),
         (
             "Generation model",
             settings.generation_model if settings is not None else "Unavailable",
-            "Configured for AI Chat",
+            (
+                f"{settings.generation_max_output_tokens} output-token limit"
+                if settings is not None
+                else "Configured for AI Chat"
+            ),
             "purple",
         ),
     )
@@ -509,6 +577,21 @@ def _render_document_library(
     uploaded_payloads = (
         [(uploaded, uploaded.getvalue()) for uploaded in uploads] if uploads else []
     )
+    oversized_uploads = [
+        (uploaded.name, len(content))
+        for uploaded, content in uploaded_payloads
+        if len(content) > settings.max_upload_size_mb * 1024 * 1024
+    ]
+    for filename, size_bytes in oversized_uploads:
+        st.error(
+            f"{filename} exceeds the configured "
+            f"{settings.max_upload_size_mb} MB upload limit."
+        )
+    uploaded_payloads = [
+        (uploaded, content)
+        for uploaded, content in uploaded_payloads
+        if len(content) <= settings.max_upload_size_mb * 1024 * 1024
+    ]
     upload_keys: list[str] = []
     duplicate_occurrences: dict[str, int] = {}
     for uploaded, content in uploaded_payloads:
@@ -776,7 +859,7 @@ def _render_retrieval_playground(
                     vector_store=store,
                 )
         except RetrievalError as exc:
-            st.error(f"Retrieval failed: {exc}")
+            st.error(_safe_ui_error("Retrieval", exc))
             return
         finally:
             embedding_service.close()
@@ -809,10 +892,21 @@ def _render_retrieval_playground(
                 or chunk.page_number == -1
                 else f"Page {chunk.page_number}"
             )
+            relevance_label = (
+                "Within threshold"
+                if threshold is not None
+                and chunk.cosine_distance <= float(threshold)
+                else "Threshold not applied"
+            )
             with st.expander(
                 f"Rank {chunk.rank} · {chunk.filename} · "
                 f"{page_label} · distance {chunk.cosine_distance:.6f}"
             ):
+                st.markdown(
+                    f'<span class="cv-relevance">{relevance_label}</span>'
+                    f'<span class="cv-relevance">Rank {chunk.rank}</span>',
+                    unsafe_allow_html=True,
+                )
                 st.write(f"**Source filename:** {chunk.filename}")
                 st.write(f"**Page:** {page_label}")
                 st.write(f"**Document ID:** `{chunk.document_id}`")
@@ -840,7 +934,8 @@ def _render_source_list(st: Any, response: RAGResponse) -> None:
                 else f"Page {reference.page_number}"
             )
             st.markdown(
-                f"[{reference.number}] **{reference.filename}** — {page_label}"
+                f"[{reference.number}] **{html.escape(reference.filename)}** "
+                f"— {page_label}"
             )
 
 
@@ -864,6 +959,127 @@ def _render_retrieved_context(st: Any, response: RAGResponse) -> None:
                 f"Cosine distance: {chunk.cosine_distance:.6f}"
             )
             st.text(chunk.text)
+
+
+def _value(value: Any, name: str, default: Any = None) -> Any:
+    """Read a dataclass or dictionary field without changing its source type."""
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _serialize_source_references(response: RAGResponse) -> list[dict[str, Any]]:
+    """Create a session-safe copy of verified RAG source metadata."""
+    return [
+        {
+            "number": _value(reference, "number"),
+            "filename": _value(reference, "filename"),
+            "page_number": _value(reference, "page_number"),
+            "chunk_id": _value(reference, "chunk_id"),
+            "document_id": _value(reference, "document_id"),
+        }
+        for reference in _value(response, "source_references", ())
+    ]
+
+
+def _serialize_retrieved_chunks(response: RAGResponse) -> list[dict[str, Any]]:
+    """Create a session-safe copy of the chunks associated with a RAG answer."""
+    return [
+        {
+            "rank": _value(chunk, "rank"),
+            "filename": _value(chunk, "filename"),
+            "page_number": _value(chunk, "page_number"),
+            "chunk_id": _value(chunk, "chunk_id"),
+            "document_id": _value(chunk, "document_id"),
+            "cosine_distance": _value(chunk, "cosine_distance"),
+            "text": _value(chunk, "text"),
+        }
+        for chunk in _value(response, "retrieved_chunks", ())
+    ]
+
+
+def _serialize_rag_history(response: RAGResponse) -> dict[str, Any]:
+    """Serialize RAG answer and evidence for reliable session history rendering."""
+    return {
+        "answer": _value(response, "answer", ""),
+        "missing_context": bool(_value(response, "missing_context", False)),
+        "generation_model": _value(response, "generation_model", ""),
+        "retrieval_duration_seconds": _value(
+            response,
+            "retrieval_duration_seconds",
+            0.0,
+        ),
+        "source_references": _serialize_source_references(response),
+        "retrieved_chunks": _serialize_retrieved_chunks(response),
+    }
+
+
+def _serialize_comparison_history(
+    response: ComparisonResponse,
+) -> dict[str, Any]:
+    """Serialize both independently generated compare-mode responses."""
+    plain = _value(response, "plain")
+    rag = _value(response, "rag")
+    return {
+        "plain": {
+            "answer": _value(plain, "answer", ""),
+            "generation_model": _value(plain, "generation_model", ""),
+        },
+        "rag": _serialize_rag_history(rag),
+    }
+
+
+def _render_historical_sources(st: Any, rag: dict[str, Any]) -> None:
+    """Render verified source references preserved in session history."""
+    references = rag.get("source_references", ())
+    if not references:
+        st.caption("No verified citations were returned.")
+        return
+    with st.expander("Sources", expanded=False):
+        for reference in references:
+            page_number = reference.get("page_number")
+            page_label = (
+                "Document-level source"
+                if page_number is None or page_number == -1
+                else f"Page {page_number}"
+            )
+            filename = html.escape(str(reference.get("filename") or "Unknown source"))
+            st.markdown(
+                '<div class="cv-source-card">'
+                f"[{reference.get('number')}] <strong>{filename}</strong>"
+                f" — {page_label}"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def _render_historical_context(st: Any, rag: dict[str, Any]) -> None:
+    """Render retrieved chunks preserved in session history."""
+    chunks = rag.get("retrieved_chunks", ())
+    if not chunks:
+        st.caption("No retrieved context was available.")
+        return
+    with st.expander("Retrieved context", expanded=False):
+        for chunk in chunks:
+            page_number = chunk.get("page_number")
+            page_label = (
+                "Document-level source"
+                if page_number is None or page_number == -1
+                else f"Page {page_number}"
+            )
+            st.markdown(
+                f"**Rank {chunk.get('rank')} · "
+                f"{html.escape(str(chunk.get('filename') or 'Unknown source'))} "
+                f"· {page_label}**"
+            )
+            distance = chunk.get("cosine_distance")
+            st.caption(
+                f"Chunk ID: {chunk.get('chunk_id')} · "
+                f"Cosine distance: {float(distance):.6f}"
+                if isinstance(distance, (int, float))
+                else f"Chunk ID: {chunk.get('chunk_id')}"
+            )
+            st.text(chunk.get("text") or "")
 
 
 def _render_ai_chat(
@@ -1004,7 +1220,7 @@ def _render_ai_chat(
                         "role": "assistant",
                         "mode": mode,
                         "question": question.strip(),
-                        "rag_response": rag,
+                        "rag_response": _serialize_rag_history(rag),
                     }
                 )
                 st.subheader("Grounded answer")
@@ -1034,7 +1250,9 @@ def _render_ai_chat(
                         "role": "assistant",
                         "mode": mode,
                         "question": question.strip(),
-                        "comparison_response": comparison,
+                        "comparison_response": _serialize_comparison_history(
+                            comparison
+                        ),
                     }
                 )
                 plain_column, rag_column = st.columns(2)
@@ -1059,7 +1277,7 @@ def _render_ai_chat(
                     _render_source_list(st, comparison.rag)
                     _render_retrieved_context(st, comparison.rag)
         except (RetrievalError, GenerationError) as exc:
-            st.error(f"AI Chat failed: {exc}")
+            st.error(_safe_ui_error("AI Chat", exc))
         finally:
             generation_service.close()
             if embedding_service is not None:
@@ -1077,29 +1295,56 @@ def _render_ai_chat(
             if message["mode"] == "Plain LLM":
                 st.markdown(
                     '<div class="cv-chat-assistant">'
-                    "<strong>Plain LLM</strong><br>"
-                    f"{html.escape(message['plain_answer']).replace(chr(10), '<br>')}"
+                    '<span class="cv-chat-mode cv-chat-mode-plain">Plain LLM</span>'
                     "</div>",
                     unsafe_allow_html=True,
                 )
+                st.markdown(message["plain_answer"])
+                st.caption(f"Model: {message.get('model', 'Not recorded')} · No document retrieval")
             elif message["mode"] == "RAG":
                 rag = message["rag_response"]
+                if not isinstance(rag, dict):
+                    rag = _serialize_rag_history(rag)
                 st.markdown(
                     '<div class="cv-chat-assistant">'
-                    "<strong>RAG</strong><br>"
-                    f"{html.escape(rag.answer).replace(chr(10), '<br>')}"
+                    '<span class="cv-chat-mode cv-chat-mode-rag">RAG</span>'
                     "</div>",
                     unsafe_allow_html=True,
                 )
+                if rag.get("missing_context"):
+                    st.info(rag["answer"])
+                else:
+                    st.markdown(rag["answer"])
+                st.caption(
+                    f"Model: {rag.get('generation_model', 'Not recorded')} · "
+                    f"Retrieved chunks: {len(rag.get('retrieved_chunks', ()))}"
+                )
+                _render_historical_sources(st, rag)
+                _render_historical_context(st, rag)
             else:
                 comparison = message["comparison_response"]
+                if not isinstance(comparison, dict):
+                    comparison = _serialize_comparison_history(comparison)
                 plain_column, rag_column = st.columns(2)
                 with plain_column:
-                    st.markdown("**Plain LLM:**")
-                    st.write(comparison.plain.answer)
+                    st.markdown(
+                        '<span class="cv-chat-mode cv-chat-mode-plain">Plain LLM</span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(comparison["plain"]["answer"])
+                    st.caption("No document retrieval")
                 with rag_column:
-                    st.markdown("**RAG:**")
-                    st.write(comparison.rag.answer)
+                    st.markdown(
+                        '<span class="cv-chat-mode cv-chat-mode-rag">RAG</span>',
+                        unsafe_allow_html=True,
+                    )
+                    rag = comparison["rag"]
+                    if rag.get("missing_context"):
+                        st.info(rag["answer"])
+                    else:
+                        st.markdown(rag["answer"])
+                    _render_historical_sources(st, rag)
+                    _render_historical_context(st, rag)
             st.divider()
 
 
@@ -1153,6 +1398,25 @@ def _render_settings(
         ("Chunk size", str(settings.chunk_size), "Approximate tokens"),
         ("Chunk overlap", str(settings.chunk_overlap), "Approximate tokens"),
         ("Retrieval top-k", str(settings.retrieval_top_k), "Default result count"),
+        (
+            "Relevance threshold",
+            (
+                f"{settings.retrieval_min_distance:.2f}"
+                if settings.retrieval_min_distance is not None
+                else "Disabled"
+            ),
+            "Maximum cosine distance",
+        ),
+        (
+            "Embedding dimension",
+            str(settings.embedding_dimension),
+            "Gemini vector dimension",
+        ),
+        (
+            "Gemini API timeout",
+            f"{settings.gemini_api_timeout_ms / 1000:.1f} s",
+            "SDK request timeout",
+        ),
         ("Collection name", settings.chroma_collection_name, "ChromaDB collection"),
         (
             "Persistence directory",
@@ -1191,6 +1455,49 @@ def _render_settings(
     )
 
 
+def _maybe_bootstrap_knowledge_base(
+    st: Any,
+    settings: Settings,
+) -> None:
+    """Bootstrap only an empty collection when explicitly enabled."""
+    if not settings.knowledge_bootstrap_enabled:
+        return
+    if st.session_state.get("cv_bootstrap_attempted"):
+        return
+    st.session_state["cv_bootstrap_attempted"] = True
+    try:
+        store = _get_chroma_store(st, settings)
+        if store.get_vector_count() > 0:
+            return
+        embedding_service = EmbeddingService(settings)
+        try:
+            with st.spinner("Preparing the production knowledge base..."):
+                report = ensure_knowledge_base(
+                    settings=settings,
+                    embedding_service=embedding_service,
+                    vector_store=store,
+                    enabled=True,
+                    timeout_seconds=settings.bootstrap_timeout_seconds,
+                )
+        finally:
+            embedding_service.close()
+        if report.status == "missing_key":
+            st.warning(
+                "The knowledge base is empty. Configure GEMINI_API_KEY to "
+                "enable first-time indexing."
+            )
+        elif report.status == "failed":
+            st.warning(
+                "The knowledge base could not be prepared. Retrieval remains "
+                "available only for any existing indexed content."
+            )
+    except Exception:
+        st.warning(
+            "The knowledge base could not be initialized. "
+            "Check storage and API configuration."
+        )
+
+
 def main() -> None:
     """Run the Streamlit application."""
     try:
@@ -1216,6 +1523,9 @@ def main() -> None:
         settings = None
         config_error = str(exc)
 
+    if settings is not None:
+        _maybe_bootstrap_knowledge_base(st, settings)
+
     with st.sidebar:
         st.markdown('<div class="cv-brand">◈ CyberVault RAG</div>', unsafe_allow_html=True)
         st.markdown('<div class="cv-tagline">AI-Powered Document Intelligence</div>', unsafe_allow_html=True)
@@ -1233,7 +1543,7 @@ def main() -> None:
             key="cv_navigation",
         )
         st.markdown("---")
-        st.caption("Phase 6 · Complete application")
+        st.caption("Phase 3 · Enhanced workspace")
 
     if page == "Dashboard":
         _render_dashboard(st, settings, config_error)

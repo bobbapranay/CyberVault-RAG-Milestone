@@ -24,6 +24,10 @@ def _clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         "GENERATION_TEMPERATURE",
         "GENERATION_MAX_OUTPUT_TOKENS",
         "RAG_CONTEXT_LIMIT",
+        "GEMINI_API_TIMEOUT_MS",
+        "KNOWLEDGE_BOOTSTRAP_ENABLED",
+        "BOOTSTRAP_TIMEOUT_SECONDS",
+        "MAX_UPLOAD_SIZE_MB",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -47,10 +51,11 @@ def test_configuration_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path) -> No
     assert settings.embedding_batch_size == 32
     assert settings.embedding_dimension == 3072
     assert settings.retrieval_max_top_k == 20
-    assert settings.retrieval_min_distance is None
     assert settings.generation_temperature == 0.2
     assert settings.generation_max_output_tokens == 1024
     assert settings.rag_context_limit == 12000
+    assert settings.gemini_api_timeout_ms == 30000
+    assert settings.retrieval_min_distance == 0.30
 
 
 def test_environment_variables_are_loaded_from_dotenv(
@@ -63,7 +68,8 @@ def test_environment_variables_are_loaded_from_dotenv(
         "GEMINI_API_KEY=dotenv-test-key\n"
         "GEMINI_GENERATION_MODEL=custom-model\n"
         "EMBEDDING_BATCH_SIZE=7\n"
-        "EMBEDDING_DIMENSION=1536\n",
+        "EMBEDDING_DIMENSION=1536\n"
+        "GEMINI_API_TIMEOUT_MS=45000\n",
         encoding="utf-8",
     )
 
@@ -73,6 +79,7 @@ def test_environment_variables_are_loaded_from_dotenv(
     assert settings.generation_model == "custom-model"
     assert settings.embedding_batch_size == 7
     assert settings.embedding_dimension == 1536
+    assert settings.gemini_api_timeout_ms == 45000
 
 
 def test_environment_values_override_dotenv(
@@ -204,3 +211,67 @@ def test_retrieval_top_k_cannot_exceed_configured_maximum() -> None:
 
     with pytest.raises(ConfigurationError, match="RETRIEVAL_MAX_TOP_K"):
         validate_config(settings)
+
+
+def test_api_timeout_must_be_within_supported_range() -> None:
+    settings = Settings(
+        gemini_api_key=None,
+        embedding_model="embedding-model",
+        generation_model="generation-model",
+        chroma_persist_directory=Path("data/chroma"),
+        chroma_collection_name="cybervault_documents",
+        chunk_size=500,
+        chunk_overlap=100,
+        retrieval_top_k=5,
+        gemini_api_timeout_ms=500,
+    )
+
+    with pytest.raises(ConfigurationError, match="GEMINI_API_TIMEOUT_MS"):
+        validate_config(settings)
+
+
+def test_relative_chroma_directory_resolves_from_project_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    monkeypatch.setattr("config.PROJECT_ROOT", project_root)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", "runtime/chroma")
+
+    settings = load_settings()
+
+    assert settings.chroma_persist_directory == project_root / "runtime" / "chroma"
+
+
+def test_bootstrap_and_upload_environment_values_are_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    monkeypatch.setattr("config.PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KNOWLEDGE_BOOTSTRAP_ENABLED", "true")
+    monkeypatch.setenv("BOOTSTRAP_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "25")
+
+    settings = load_settings()
+
+    assert settings.knowledge_bootstrap_enabled is True
+    assert settings.bootstrap_timeout_seconds == 45
+    assert settings.max_upload_size_mb == 25
+
+
+def test_invalid_bootstrap_boolean_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    _clear_settings(monkeypatch)
+    monkeypatch.setattr("config.PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KNOWLEDGE_BOOTSTRAP_ENABLED", "sometimes")
+
+    with pytest.raises(ConfigurationError, match="KNOWLEDGE_BOOTSTRAP_ENABLED"):
+        load_settings()

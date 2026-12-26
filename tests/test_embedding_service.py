@@ -194,3 +194,42 @@ def test_empty_query_is_rejected_without_client_call() -> None:
     with pytest.raises(EmbeddingServiceError, match="must not be empty"):
         service.embed_query("  ")
     assert models.calls == []
+
+def test_embedding_request_uses_configured_timeout_and_no_sdk_retries() -> None:
+    settings = _settings(batch_size=1)
+    settings = Settings(**{
+        **settings.__dict__,
+        "gemini_api_timeout_ms": 45000,
+    })
+    models = FakeModels([_response(1)])
+    service = EmbeddingService(
+        settings,
+        client=SimpleNamespace(models=models),
+    )
+
+    service.embed_chunks([_chunk("chunk-0")])
+
+    http_options = models.calls[0]["config"].http_options
+    assert http_options.timeout == 45000
+    assert http_options.retry_options.attempts == 1
+
+
+def test_permanent_auth_error_is_not_retried() -> None:
+    class APIError(Exception):
+        code = 401
+
+    delays = []
+    models = FakeModels([APIError("private")])
+    service = EmbeddingService(
+        _settings(),
+        client=SimpleNamespace(models=models),
+        max_retries=3,
+        sleep=lambda delay: delays.append(delay),
+    )
+
+    result = service.embed_chunks([_chunk("chunk-0")])
+
+    assert result.failed_count == 1
+    assert "embedding request failed" in result.failures[0].message
+    assert len(models.calls) == 1
+    assert delays == []

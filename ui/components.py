@@ -94,3 +94,16 @@ def empty_state(
         """,
         unsafe_allow_html=True,
     )
+
+
+def mode_badge(st: Any, mode: str) -> None:
+    """Render a compact, accessible response-mode indicator."""
+    mode_key = {
+        "RAG": "rag",
+        "Plain LLM": "plain",
+        "Compare": "compare",
+    }.get(mode, "plain")
+    st.markdown(
+        f'<span class="cv-chat-mode cv-chat-mode-{mode_key}">{mode}</span>',
+        unsafe_allow_html=True,
+    )

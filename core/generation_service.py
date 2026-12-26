@@ -11,6 +11,7 @@ from config import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+PERMANENT_STATUS_CODES = frozenset({400, 401, 403, 404})
 
 
 class GenerationError(RuntimeError):
@@ -104,10 +105,17 @@ class GenerationService:
             ) from exc
 
         client = self._get_client()
+        from google.genai import types
+
+        http_options = types.HttpOptions(
+            timeout=self.settings.gemini_api_timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             temperature=self.settings.generation_temperature,
             max_output_tokens=self.settings.generation_max_output_tokens,
+            http_options=http_options,
         )
         started_at = time.monotonic()
         for attempt in range(self._max_retries + 1):
@@ -133,6 +141,10 @@ class GenerationService:
                 retryable = retryable or isinstance(
                     exc,
                     (TimeoutError, ConnectionError),
+                )
+                retryable = (
+                    retryable
+                    and status_code not in PERMANENT_STATUS_CODES
                 )
                 if retryable and attempt < self._max_retries:
                     delay = min(
